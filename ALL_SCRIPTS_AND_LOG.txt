@@ -1,0 +1,856 @@
+######## RUN_ORDER.md
+# Порядок запуска скриптов (все запуски из одной рабочей папки; входные файлы в /mnt/user-data/uploads)
+
+Входные файлы: Jiang_2026.pdf (метод), KO_presence_absence_bile_carb.tsv, MAG_table_abundance-2.tsv, metadata.tsv,
+pathway_long.tsv, pathways.yaml, MAG_correct_taxonomy.xlsx, problem_KO_for_KEGG_check.tsv (с правками пользователя).
+
+Подготовка окружения
+  pip install numpy pandas scipy scikit-learn networkx kmeans1d matplotlib seaborn openpyxl statsmodels pyyaml
+  pip install pyseat --no-deps
+  Патч PySEAT (в версии 0.0.1.4): в pyseat/SEAT.py заменить `nx.from_numpy_matrix` -> `nx.from_numpy_array`
+  (hier.py/hier2.py подгружают SEAT.py напрямую, без torch). cluster_genomes.py делает этот патч в памяти сам.
+
+Порядок
+  1. python 00_make_taxonomy_and_rename.py taxonomy     # tax_lpsn.csv (LPSN-таксономия; нужна prep.py)
+  2. python prep.py                                      # проверка согласования данных (639 MAG, 36 образцов)
+  3. python hier.py                                      # Jaccard -> Eprior.npy; суперкластеры (PySEAT) -> top.pkl
+  4. python hier2.py                                     # кластеры внутри суперкластеров -> hierarchy.csv (старые имена S1-C1)
+  5. python metrics.py                                   # SE/FR/nFR/D по образцам и узлам; сравнение групп (старые имена узлов)
+  6. python analyze2.py                                  # пермутации, обилие/богатство узлов, связь SE~обилие
+  7. python 00_make_taxonomy_and_rename.py rename        # S1..S5 -> A..E, S1-C1 -> A-1 ... во всех таблицах
+  8. python b12.py                                       # пути B12 (M00924, M00925, M00122) -> b12_completeness.csv, pathways_B12_addition.yaml
+  9. python analyze3.py                                  # аннотация кластеров, сигнатурные пути, пути на уровне сообщества, таксономия, разнообразие
+ 10. python keystone.py                                  # PageRank ключевые виды по группам + подвыборки
+ 11. python problemko.py                                 # (необязательно) файл KO для сверки с KEGG
+ 12. python outputs.py                                   # рисунки fig1/fig2 + Excel
+ 13. python treedata.py ; python netfig.py               # матрицы расстояний, newick, сетевые рисунки
+ 14. python xl.py                                        # лист "clusters" в Excel (русские заголовки)
+ Отдельно: cluster_genomes.py — самостоятельный скрипт кластеризации для пользователя (имена A.. и 1..).
+
+Важно: шаги 5-6 выполнялись ДО переименования (внутри них старые имена S1-C1); шаги 8+ - после. Скрипты outputs.py/treedata.py/netfig.py
+содержат жёстко прописанные новые имена узлов (C, E, C-1, A-4, E-2, порядок суперкластеров B,D,A,C,E по UPGMA) и названия фил (LPSN).
+Пути выхода: /mnt/user-data/outputs (рисунки, Excel, tree_data).
+######## ANALYSIS_LOG.md
+# Журнал анализа (чтобы восстановить ход в другом чате)
+
+## Задача пользователя
+Повторить анализ из Jiang et al. 2026 (Microbiome 14:17, иерархия функциональной избыточности по структурной энтропии) на своих данных:
+сравнить подростков с ожирением (n=20) и нормальной массой (n=16); посчитать SE, FR, nFR для всех кластеров и дерева; сравнить группы;
+написать резюме и биологическую интерпретацию; Results/Methods/новизна; скрипты для самостоятельной кластеризации.
+
+## Данные и решения
+- KO-таблица: 6355 признаков (6002 KO + 353 dbCAN_substrate) × 654 MAG; в таблице обилия 643 MAG; пересечение 639 MAG (использованы).
+- Образцы: 36 (метаданные: group obesity/control, sex, age). Исправление идентификатора 10G -> 10gf (регистр/суффикс).
+- Обилие нормировано на сумму по 639 MAG в образце.
+- Таксономия: колонка «валидная таксономия LPSN» из MAG_correct_taxonomy.xlsx (2 MAG без LPSN -> GTDB/без аннотации; опечатка Candidadus исправлена).
+  В LPSN-названиях остались GTDB-суффиксы (_E, _R, _A) - не менял, сообщил пользователю.
+- KEGG недоступен из песочницы (rest.kegg.jp блокируется). Пользователь сверил KO вручную (файл problem_KO_for_KEGG_check.tsv): ошибок в KO нет,
+  K11189 не существует (исключён, на числа не влияет). Позже пользователь прислал KO для B12 (M00122, M00924, M00925) -> b12.py.
+
+## Метод (как реализовано)
+- Сходство геномов: Jaccard по бинарным профилям (E_prior); дистанция d=1-J.
+- Иерархия: PySEAT (top-down, kNN k=10): суперкластеры (оптимум по SE при k=5: SE 8.74 против 9.30 при k=1), затем PySEAT внутри каждого суперкластера
+  (max_k=min(12,n/3); суперкластеры <8 не делятся) -> 17 кластеров. Это приближение «компактного 3-уровневого дерева» авторов.
+- Per-sample: D=Σ_{i≠j}p_ip_j, FR=Σ_{i≠j}J_ij p_ip_j (p нормированы внутри узла), nFR=FR/D; SE по уравнениям 1 и 7 (граф w=J*p_i*p_j, i≠j, нормировка vol(G),
+  без поправки topology entropy; SE узла = сумма S по узлу и всем потомкам включая листья).
+- Сравнение: Mann-Whitney, BH по узлам внутри метрики, Cliff's delta, OLS с полом и возрастом, пермутации меток (3000), связь SE~обилие узла (Spearman).
+- Пути: из pathways.yaml/pathway_long.tsv (отсутствующие строки = полнота 0) + B12; сигнатуры кластера: полнота внутри vs остальные геномы суперкластера (δ>0.5, q<0.05).
+- Ключевые виды: групповая сеть E=ΣP_iP_jJ_ij, лог-масштаб 0-1, PageRank (0.85); 100 подвыборок по 14 образцов.
+
+## Названия
+Суперкластеры A..E (размеры 271, 228, 70, 35, 35). Кластеры: внутри суперкластера A-1.. по убыванию размера:
+A-1 107, A-2 72, A-3 49, A-4 43; B-1 87, B-2 86, B-3 40, B-4 15; C-1 30, C-2 25, C-3 15; D-1 13, D-2 11, D-3 11; E-1 16, E-2 12, E-3 7.
+Сквозная нумерация 1..17 (cluster_genomes.py): 1=A-1, 2=B-1, 3=B-2, 4=A-2, 5=A-3, 6=A-4, 7=B-3, 8=C-1, 9=C-2, 10=E-1, 11=B-4, 12=C-3, 13=D-1, 14=E-2, 15=D-2, 16=D-3, 17=E-3.
+Старые имена: S1..S5 = A..E; S1-C4 = A-4; S3-C1 = C-1; S5-C2 = E-2 и т.д.
+
+## Ключевые результаты
+- SE ниже при ожирении: дерево целиком 3.53 vs 3.93 (q=0.027); суперкластер C 0.34 vs 0.68 (q=0.027); E q=0.052; кластеры C-1 (q=0.023), A-4 и E-2 (q=0.044).
+  Устойчиво к поправке на пол/возраст и пермутациям. C-2, C-3 только номинально (q~0.13).
+- FR и nFR значимо не различаются (все q>=0.075 для FR; все q>=0.62 для nFR); корень nFR 0.393 vs 0.377 (p=0.034, q=0.62); FR B-3 тенденция (q=0.075).
+- Оговорка: SE кластеров коррелирует с их обилием (ρ~0.8-0.99), кластеры A-4, C, C-1, E-2 различаются и по обилию (q<0.05); SE корня ~ выравненность (ρ=0.96 с Шенноном; Шеннон медианы 2.61 ожирение vs 3.15 норма).
+- Таксономия: ниже при ожирении Faecalibacterium prausnitzii, Blautia wexlerae, Agathobacter, Hominimerdicola и др. (q<~0.07); log2 Bacillota/Bacteroidota 0.35 vs 0.95 (p=0.22).
+- Пути на уровне сообщества: деградация муцина выше при ожирении (q=0.077), ABC-транспорт сахаров ниже (q=0.077), B12 de novo ниже (0.18 vs 0.27, q=0.089) - тенденции.
+- Ключевые виды: в обеих группах первый - Faecalibacterium prausnitzii; полицентричность/моноцентричность не различаются (отношение PR1/PR2 ~1.15).
+- Пояснение про «использование продуктов ферментации (лактат, этанол)»: путь = наличие K00016/K03778/K04072 (LDH, adhE), ферменты обратимы, направление (образование/потребление) не определяется.
+
+## Что было выдано пользователю
+Excel FR_hierarchy_obesity_vs_control.xlsx (лист clusters + таблицы), fig1/fig2, tree_data/ (матрицы дистанций, newick, сети), problem_KO_for_KEGG_check.tsv,
+pathways_B12_addition.yaml, блоки Results (кластеризация; сравнение групп SE/FR/nFR), Methods, текст про новизну (с оговорками и ссылкой на расхождения с литературой), clustering_scripts/.
+
+######## 00_make_taxonomy_and_rename.py
+"""ШАГ 0 (taxonomy) и ШАГ 5 (rename) из анализа.
+Запускать: `python 00_make_taxonomy_and_rename.py taxonomy`  - до всего (создаёт tax_lpsn.csv)
+           `python 00_make_taxonomy_and_rename.py rename`    - после metrics.py и analyze2.py (переименование S1-C1 -> A-1 и т.д.)
+"""
+import sys,pandas as pd
+mode=sys.argv[1]
+if mode=='taxonomy':
+    x=pd.read_excel('/mnt/user-data/uploads/MAG_correct_taxonomy.xlsx').iloc[1:].drop_duplicates('Название МАГ').set_index('Название МАГ')
+    L=x['валидная таксономия LPSN'].copy(); G=x['Таксономия (GTDB)']
+    nul=L.isna(); L[nul]=G[nul]; L=L.str.replace('Candidadus','Candidatus')   # опечатка в файле
+    L.to_frame('tax_lpsn').to_csv('tax_lpsn.csv')
+else:
+    from prep import load
+    F,A,m,tax,a,ann=load()
+    H=pd.read_csv('hierarchy.csv',index_col=0)
+    old=H.cluster.copy()
+    sc={f'S{i}':l for i,l in zip(range(1,6),'ABCDE')}           # суперкластеры S1..S5 -> A..E (порядок по размеру)
+    H['supercluster']=H.supercluster.map(sc); H['cluster']=[sc[c.split('-')[0]]+'-'+c.split('C')[1] for c in old]
+    H['tax']=tax; H['phylum']=tax.str.extract(r'p__([^;]+)')[0]; H['genus']=tax.str.extract(r'g__([^;]+)')[0]; H['species']=tax.str.extract(r's__(.*)$')[0]
+    H.to_csv('hierarchy.csv')
+    def rn(n):
+        if n=='ROOT': return n
+        return sc[n] if '-' not in n else sc[n.split('-')[0]]+'-'+n.split('C')[1]
+    for f in ['per_sample_node_metrics.csv','group_comparison.csv','abundance_richness_comparison.csv']:
+        d=pd.read_csv(f); d['node']=d.node.map(rn); d.to_csv(f,index=False)
+
+######## prep.py
+import pandas as pd, numpy as np
+U='/mnt/user-data/uploads/'
+def load():
+    k=pd.read_csv(U+'KO_presence_absence_bile_carb.tsv',sep='\t',index_col=0,low_memory=False)
+    ann=k[[c for c in k.columns if not c.endswith('.ko.tsv')]]
+    F=k[[c for c in k.columns if c.endswith('.ko.tsv')]].astype(float)
+    F.columns=[c.replace('.ko.tsv','') for c in F.columns]
+    a=pd.read_csv(U+'MAG_table_abundance-2.tsv',sep='\t',decimal=',')
+    a=a.rename(columns={'Название МАГ':'MAG','Таксономия (GTDB)':'tax','Качество':'quality','Completeness, %':'compl','Contamination, %':'contam'})
+    scols=list(a.columns[8:])
+    a=a.drop_duplicates('MAG').set_index('MAG')
+    A=a[scols].apply(pd.to_numeric,errors='coerce').fillna(0)
+    m=pd.read_csv(U+'metadata.tsv',sep='\t').set_index('SampleID')
+    m.index=m.index.str.lower()
+    mp={}
+    for s in scols:
+        l=s.lower()
+        if l not in m.index and l+'f' in m.index: l=l+'f'   # 10G -> 10gf
+        mp[s]=l
+    A=A.rename(columns=mp)
+    m=m.loc[A.columns]
+    mags=[x for x in A.index if x in F.columns]
+    F=F[mags]; A=A.loc[mags]; tax=a.loc[mags,'tax']
+    tl=pd.read_csv('tax_lpsn.csv',index_col=0)['tax_lpsn']
+    tax=tl.reindex(mags).fillna(tax)
+    return F,A,m,tax,a.loc[mags],ann
+if __name__=='__main__':
+    F,A,m,tax,a,ann=load()
+    print(F.shape,A.shape,m.group.value_counts().to_dict())
+    print('feature types:',F.index.str.startswith('K').sum(),'KO;',(~F.index.str.startswith('K')).sum(),'other')
+    print('MAG without features:',(F.sum()==0).sum(), 'MAG zero abundance:',(A.sum(1)==0).sum())
+    print('KO table MAGs not in abundance / vice versa')
+    print(m.groupby('group').age.describe()); print(pd.crosstab(m.group,m.sex))
+    print(ann.bile_acid.value_counts().to_dict(), ann.carbohydrate.value_counts().to_dict())
+    print('features per MAG',F.sum().describe())
+    print(A.sum().describe())
+    print(tax.str.extract(r'p__([^;]+)')[0].value_counts())
+
+######## hier.py
+import sys, numpy as np, pandas as pd, pickle, warnings
+warnings.filterwarnings('ignore')
+sys.path.insert(0,'/usr/local/lib/python3.12/dist-packages')
+import importlib.util, types
+# import SEAT.py directly (avoid torch import in package __init__)
+pkg=types.ModuleType('pyseat'); pkg.__path__=['/usr/local/lib/python3.12/dist-packages/pyseat']; sys.modules['pyseat']=pkg
+from pyseat.SEAT import pySETree
+from prep import load
+F,A,m,tax,a,ann=load()
+X=F.values.T            # MAG x feature
+inter=X@X.T; cnt=X.sum(1)
+J=inter/(cnt[:,None]+cnt[None,:]-inter)   # Jaccard similarity (binary == weighted Jaccard for 0/1)
+np.fill_diagonal(J,1.0)
+np.save('Eprior.npy',J)
+def knn(aff,k):
+    n=aff.shape[0];k=min(k,n-1);K=np.zeros_like(aff)
+    for i in range(n):
+        row=aff[i].copy();row[i]=-1;K[i,np.argsort(-row)[:k]]=1
+    K=(K+K.T)/2;K[np.nonzero(K)]=1;return K
+def se_tree(aff,k_nn,min_k,max_k):
+    t=pySETree(aff.copy(),knn(aff,k_nn),min_k=min_k,max_k=max_k,strategy='top_down',verbose=False)
+    t.build_tree()
+    t.contract_tree(t.Z,list(range(min_k,max_k+1)))
+    return t
+t=se_tree(J,10,1,25)
+print('SE score by k (top-level):');print(t.se_scores.round(4).T.to_string())
+print('optimal k',t.optimal_k)
+lab=np.array(t.optimal_clusters)
+print(pd.Series(lab).value_counts().sort_index().to_dict())
+pickle.dump({'lab1':lab,'se_scores':t.se_scores},open('top.pkl','wb'))
+
+######## hier2.py
+import sys,types,pickle,numpy as np,pandas as pd,warnings
+warnings.filterwarnings('ignore')
+pkg=types.ModuleType('pyseat'); pkg.__path__=['/usr/local/lib/python3.12/dist-packages/pyseat']; sys.modules['pyseat']=pkg
+from pyseat.SEAT import pySETree
+from prep import load
+F,A,m,tax,a,ann=load()
+J=np.load('Eprior.npy'); lab=pickle.load(open('top.pkl','rb'))['lab1']
+def knn(aff,k):
+    n=aff.shape[0];k=min(k,n-1);K=np.zeros_like(aff)
+    for i in range(n):
+        row=aff[i].copy();row[i]=-1;K[i,np.argsort(-row)[:k]]=1
+    K=(K+K.T)/2;K[np.nonzero(K)]=1;return K
+order=pd.Series(lab).value_counts().index.tolist()   # by size desc
+sname={old:f'S{i+1}' for i,old in enumerate(order)}
+mags=np.array(F.columns); rows=[]
+for old in order:
+    idx=np.where(lab==old)[0]; S=sname[old]; n=len(idx)
+    if n<8:
+        for i in idx: rows.append((mags[i],S,f'{S}-C1')); 
+        continue
+    sub=J[np.ix_(idx,idx)].copy()
+    mk=min(12,n//3)
+    t=pySETree(sub,knn(sub,min(10,n-1)),min_k=1,max_k=mk,strategy='top_down');t.build_tree();t.contract_tree(t.Z,list(range(1,mk+1)))
+    sl=np.array(t.optimal_clusters)
+    o2=pd.Series(sl).value_counts().index.tolist(); nm={o:f'{S}-C{i+1}' for i,o in enumerate(o2)}
+    print(S,n,'-> k=',t.optimal_k,pd.Series(sl).value_counts().tolist())
+    for i,s in zip(idx,sl): rows.append((mags[i],S,nm[s]))
+H=pd.DataFrame(rows,columns=['MAG','supercluster','cluster']).set_index('MAG').loc[mags]
+H['tax']=tax; H['phylum']=tax.str.extract(r'p__([^;]+)')[0]; H['genus']=tax.str.extract(r'g__([^;]+)')[0]; H['species']=tax.str.extract(r's__(.*)$')[0]
+H.to_csv('hierarchy.csv'); print(H.cluster.nunique(),'clusters')
+
+######## metrics.py
+import numpy as np,pandas as pd,warnings
+from scipy.stats import mannwhitneyu
+from statsmodels.stats.multitest import multipletests
+import statsmodels.formula.api as smf
+warnings.filterwarnings('ignore')
+from prep import load
+F,A,m,tax,a,ann=load()
+J=np.load('Eprior.npy'); H=pd.read_csv('hierarchy.csv',index_col=0).loc[F.columns]
+mags=np.array(F.columns); n=len(mags)
+P=A.div(A.sum(0),axis=1)           # relative abundance within MAG community (sum=1)
+S1=1-J                              # d_ij
+nodes={'ROOT':np.arange(n)}
+for s,g in H.groupby('supercluster'): nodes[s]=np.where(H.supercluster==s)[0]
+for c,g in H.groupby('cluster'): nodes[c]=np.where(H.cluster==c)[0]
+def key(x): return (0,0) if x=='ROOT' else ((1,int(x[1:])) if '-' not in x else (2,int(x[1:].split('-')[0])*100+int(x.split('C')[1])))
+names=sorted(nodes,key=key)
+parent={c:H.cluster.eq(c).idxmax() and H.loc[H.cluster==c,'supercluster'].iloc[0] for c in H.cluster.unique()}
+for s in H.supercluster.unique(): parent[s]='ROOT'
+rows=[]
+for sid in P.columns:
+    p=P[sid].values
+    # --- FR / nFR / D
+    out={}
+    for nm in names:
+        idx=nodes[nm]; q=p[idx]; tot=q.sum(); pres=(q>0).sum()
+        if pres<2: out[nm]=dict(FR=np.nan,nFR=np.nan,D=np.nan,rich=pres,relab=tot); continue
+        q=q/tot; pp=np.outer(q,q); np.fill_diagonal(pp,0)
+        D=pp.sum(); FRv=(J[np.ix_(idx,idx)]*pp).sum()
+        out[nm]=dict(FR=FRv,nFR=FRv/D,D=D,rich=pres,relab=tot)
+    # --- SE (Eq.1+7) on sample graph E_ij=(1-d_ij) p_i p_j, i!=j
+    W=J*np.outer(p,p); np.fill_diagonal(W,0); vol=W.sum(); deg=W.sum(1)
+    def S_node(idx,Vpar):
+        V=deg[idx].sum(); 
+        if V<=0 or Vpar<=0: return 0.0
+        g=V-W[np.ix_(idx,idx)].sum()
+        return -g/vol*np.log2(V/Vpar)
+    Sown={}
+    for nm in names:
+        if nm=='ROOT': Sown[nm]=0.0; continue
+        Vpar=vol if parent[nm]=='ROOT' else deg[nodes[parent[nm]]].sum()
+        Sown[nm]=S_node(nodes[nm],Vpar)
+    # leaves: parent = cluster
+    leafS=np.zeros(n)
+    for c in H.cluster.unique():
+        idx=nodes[c]; Vc=deg[idx].sum()
+        for i in idx:
+            if deg[i]>0 and Vc>0: leafS[i]=-deg[i]/vol*np.log2(deg[i]/Vc)
+    for nm in names:
+        idx=nodes[nm]
+        if nm=='ROOT': sub=[x for x in names]
+        elif '-' not in nm: sub=[x for x in names if x==nm or ('-' in x and parent[x]==nm)]
+        else: sub=[nm]
+        out[nm]['SE']=sum(Sown[x] for x in sub)+leafS[idx].sum()
+        out[nm]['SE_own']=Sown[nm]
+    for nm,d in out.items(): rows.append(dict(sample=sid,node=nm,**d))
+R=pd.DataFrame(rows); R['group']=R['sample'].map(m.group); R.to_csv('per_sample_node_metrics.csv',index=False)
+# ---------------- group comparison
+def cliff(x,y):
+    u=mannwhitneyu(x,y).statistic; return 2*u/(len(x)*len(y))-1
+res=[]
+for nm in names:
+    for met in ['SE','FR','nFR','D']:
+        d=R[R.node==nm]; ob=d[d.group=='obesity'].set_index('sample')[met].dropna(); ct=d[d.group=='control'].set_index('sample')[met].dropna()
+        r=dict(node=nm,metric=met,n_ob=len(ob),n_ct=len(ct),median_ob=ob.median(),median_ct=ct.median(),mean_ob=ob.mean(),mean_ct=ct.mean())
+        if len(ob)>=5 and len(ct)>=5 and not (ob.nunique()==1 and ct.nunique()==1):
+            u,pv=mannwhitneyu(ob,ct,alternative='two-sided'); r.update(p=pv,cliffs_delta=cliff(ob,ct),log2FC=np.log2((ob.mean()+1e-12)/(ct.mean()+1e-12)))
+            dd=d[['sample',met]].dropna().assign(group=lambda x:x['sample'].map(m.group),sex=lambda x:x['sample'].map(m.sex),age=lambda x:x['sample'].map(m.age))
+            try:
+                fit=smf.ols(f'{met}~C(group,Treatment("control"))+C(sex)+age',dd).fit(); r['p_adj_sex_age']=fit.pvalues.iloc[1]; r['beta_adj']=fit.params.iloc[1]
+            except Exception: pass
+        res.append(r)
+C=pd.DataFrame(res)
+for met in ['SE','FR','nFR','D']:
+    ix=C.metric==met; ok=ix&C.p.notna()
+    C.loc[ok,'q_BH']=multipletests(C.loc[ok,'p'],method='fdr_bh')[1]
+C['level']=C.node.map(lambda x:'root' if x=='ROOT' else ('supercluster' if '-' not in x else 'FRC'))
+C.to_csv('group_comparison.csv',index=False)
+pd.set_option('display.width',250); pd.set_option('display.max_columns',30)
+print(C[C.metric.isin(['SE','nFR','FR'])].sort_values('p').head(25)[['node','metric','median_ob','median_ct','cliffs_delta','p','q_BH','p_adj_sex_age','n_ob','n_ct']].round(4).to_string())
+print(C[(C.level!='FRC')&C.metric.isin(['SE','nFR','FR'])][['node','metric','median_ob','median_ct','cliffs_delta','p','q_BH']].round(4).to_string())
+
+######## analyze2.py
+import numpy as np,pandas as pd,warnings
+from scipy.stats import mannwhitneyu,spearmanr
+from statsmodels.stats.multitest import multipletests
+warnings.filterwarnings('ignore')
+from prep import load
+F,A,m,tax,a,ann=load()
+H=pd.read_csv('hierarchy.csv',index_col=0).loc[F.columns]
+R=pd.read_csv('per_sample_node_metrics.csv'); C=pd.read_csv('group_comparison.csv')
+rng=np.random.default_rng(1)
+def cd(x,y):
+    return 2*mannwhitneyu(x,y).statistic/(len(x)*len(y))-1
+# ---- 1. permutation test of SE / nFR / FR group difference (Cliff's delta, 5000 label shuffles)
+samples=list(m.index); lab=m.group.values
+perm=[]
+for met in ['SE','FR','nFR']:
+    for nm,d in R.groupby('node'):
+        v=d.set_index('sample')[met].reindex(samples)
+        ok=v.notna().values
+        if ok.sum()<12: continue
+        x=v.values[ok]; l=lab[ok]; obs=cd(x[l=='obesity'],x[l=='control']) if (l=='obesity').sum()>=4 and (l=='control').sum()>=4 else np.nan
+        if np.isnan(obs): continue
+        ge=0
+        for _ in range(3000):
+            pl=rng.permutation(l)
+            if abs(cd(x[pl=='obesity'],x[pl=='control']))>=abs(obs)-1e-12: ge+=1
+        perm.append(dict(node=nm,metric=met,perm_p=(ge+1)/3001))
+P=pd.DataFrame(perm); C=C.merge(P,on=['node','metric'],how='left'); C.to_csv('group_comparison.csv',index=False)
+print(C[(C.metric=='SE')&(C.q_BH<0.1)][['node','median_ob','median_ct','cliffs_delta','p','q_BH','perm_p','p_adj_sex_age']].round(4).to_string())
+# ---- 2. node abundance / richness (SE confounding check)
+res=[]
+for nm,d in R.groupby('node'):
+    d=d.set_index('sample')
+    for met in ['relab','rich']:
+        o=d.loc[m.index[m.group=='obesity'],met];c=d.loc[m.index[m.group=='control'],met]
+        res.append(dict(node=nm,metric=met,median_ob=o.median(),median_ct=c.median(),p=mannwhitneyu(o,c).pvalue,cliffs_delta=cd(o,c)))
+    rho=spearmanr(d['SE'],d['relab'],nan_policy='omit')[0]; res.append(dict(node=nm,metric='rho_SE_vs_relab',median_ob=rho))
+Ab=pd.DataFrame(res); 
+for met in ['relab','rich']:
+    ix=Ab.metric==met; Ab.loc[ix,'q_BH']=multipletests(Ab.loc[ix,'p'],method='fdr_bh')[1]
+Ab.to_csv('abundance_richness_comparison.csv',index=False)
+print(Ab[Ab.metric.isin(['relab'])].round(4).to_string())
+print(Ab[Ab.metric=='rho_SE_vs_relab'][['node','median_ob']].round(2).T.to_string())
+
+######## b12.py
+import pandas as pd,numpy as np,yaml
+from prep import load
+F,A,m,tax,a,ann=load()
+S=lambda step,ko:{'step':step,'ko':ko}
+late=[S('cobA/adenosyltransferase (btuR/cobO, M00122)',['K00798','K19221']),S('cobQ/cbiP (M00122)',['K02232']),S('cobC (M00122)',['K02225']),S('cobD (M00122)',['K02227']),
+ S('cobU/cobP (M00122)',['K02231']),S('cobT (M00122)',['K00768']),S('cobC/cobZ ribazole phosphatase (M00122)',['K02226','K22316']),S('cobS/cobV (M00122)',['K02233'])]
+ana=[S('cysG (M00924)',['K02302']),S('cobA (M00924)',['K02303','K13542']),S('sirC/MET8 (M00924)',['K02304','K24866']),S('cbiK/cbiX/cfbA (M00924)',['K02190','K03795','K22011']),
+ S('cbiL (M00924)',['K03394']),S('cbiH (M00924)',['K05934','K13541','K21479']),S('cbiF (M00924)',['K05936']),S('cbiG (M00924)',['K02189','K13541']),S('cbiD (M00924)',['K02188']),
+ S('cbiJ (M00924)',['K05895']),S('cbiT+cbiE / cbiET (M00924)',['K02191+K03399','K00595']),S('cbiC (M00924)',['K06042']),S('cbiA (M00924)',['K02224'])]
+aer=[S('cobA (M00925)',['K02303','K13542']),S('cobI / cobIJ (M00925)',['K03394','K13540']),S('cobG (M00925)',['K02229']),S('cobJ (M00925)',['K05934','K13541','K13540']),
+ S('cobM (M00925)',['K05936']),S('cobF (M00925)',['K02228']),S('cobK (M00925)',['K05895']),S('cobL (M00925)',['K00595']),S('cobH (M00925)',['K06042']),S('cobB (M00925)',['K02224']),
+ S('cobNST (M00925)',['K02230+K09882+K09883'])]
+P=[{'id':'vit_B12_de_novo','function':'Vitamin','evidence':'KEGG_module','source':'M00924, M00925, M00122','name':'B12 кобаламин de novo (корриновое кольцо + нижний лиганд)',
+    'routes':{'anaerobic_M00924_M00122':ana+late,'aerobic_M00925_M00122':aer+late}},
+   {'id':'vit_B12_corrin_anaerobic','function':'Vitamin','evidence':'KEGG_module','source':'M00924','name':'B12: корриновое кольцо, анаэробный путь (до cobyrinate a,c-diamide)','routes':{'main':ana}},
+   {'id':'vit_B12_corrin_aerobic','function':'Vitamin','evidence':'KEGG_module','source':'M00925','name':'B12: корриновое кольцо, аэробный путь (до cobyrinate a,c-diamide)','routes':{'main':aer}},
+   {'id':'vit_B12_late_steps','function':'Vitamin','evidence':'KEGG_module','source':'M00122','name':'B12: достройка cobyrinate a,c-diamide -> кобаламин','routes':{'main':late}}]
+yaml.safe_dump({'pathways':P},open('/mnt/user-data/outputs/pathways_B12_addition.yaml','w'),allow_unicode=True,sort_keys=False)
+has=lambda k,mg:k in F.index and F.at[k,mg]>0
+def comp(p,mg):
+    best=0
+    for st in p['routes'].values():
+        ok=sum(any(all(has(k,mg) for k in alt.split('+')) for alt in s['ko']) for s in st); best=max(best,ok/len(st))
+    return best
+out=pd.DataFrame({p['name']:{mg:comp(p,mg) for mg in F.columns} for p in P}); out.to_csv('b12_completeness.csv')
+allk=sorted({k for p in P for st in p['routes'].values() for s in st for a_ in s['ko'] for k in a_.split('+')})
+print('KO в таблице:',sum(k in F.index for k in allk),'из',len(allk),'; нет:',[k for k in allk if k not in F.index])
+print(out.describe().round(2).T[['mean','50%','max']]); print((out.iloc[:,0]>=0.99).sum(),'MAG с полным de novo B12')
+
+######## analyze3.py
+import numpy as np,pandas as pd,warnings
+from scipy.stats import mannwhitneyu,spearmanr
+from statsmodels.stats.multitest import multipletests
+warnings.filterwarnings('ignore')
+from prep import load
+F,A,m,tax,a,ann=load()
+H=pd.read_csv('hierarchy.csv',index_col=0).loc[F.columns]
+R=pd.read_csv('per_sample_node_metrics.csv')
+P=A.div(A.sum(0),axis=1); ob=m.index[m.group=='obesity']; ct=m.index[m.group=='control']
+def cd(x,y): return 2*mannwhitneyu(x,y).statistic/(len(x)*len(y))-1
+# pathway completeness matrix (missing = 0)
+p=pd.read_csv('/mnt/user-data/uploads/pathway_long.tsv',sep='\t').rename(columns={'function':'fn','pathway_completeness':'pc'})
+pw=p.groupby(['MAG','pathway']).agg(c=('pc','first'),fn=('fn','first')).reset_index()
+fnmap=pw.drop_duplicates('pathway').set_index('pathway').fn
+PC=pw.pivot(index='MAG',columns='pathway',values='c').reindex(F.columns).fillna(0)
+B=pd.read_csv('b12_completeness.csv',index_col=0).reindex(F.columns)
+PC=PC.join(B)
+fnmap=pd.concat([fnmap,pd.Series('Vitamin',index=B.columns)])
+# ---- cluster annotation
+rows=[]
+for nm in sorted(set(H.cluster)|set(H.supercluster)):
+    sel=(H.cluster==nm) if '-' in nm else (H.supercluster==nm); h=H[sel]
+    ph=h.phylum.value_counts(); gn=h.genus.value_counts()
+    rel=P.loc[sel.values] if False else P[sel.values]
+    meanab=rel.sum().groupby(m.group).mean()
+    top_sp=(rel.mean(axis=1).sort_values(ascending=False).head(3).index)
+    rows.append(dict(node=nm,n_MAG=sel.sum(),n_detected=int((P[sel.values].sum(1)>0).sum()),dominant_phylum=ph.index[0],phylum_share=round(ph.iloc[0]/len(h),2),
+        phyla=';'.join(f'{k}:{v}' for k,v in ph.head(4).items()),top_genera=';'.join(f'{k}:{v}' for k,v in gn.head(5).items()),
+        top_abundant_species='; '.join(h.loc[top_sp,'species'].fillna('sp.').astype(str)),relab_obesity=meanab.get('obesity'),relab_control=meanab.get('control')))
+Ann=pd.DataFrame(rows)
+# ---- signature pathways: cluster vs rest of its supercluster; supercluster vs rest of community
+sig=[]
+for nm in Ann.node:
+    if '-' in nm: sel=(H.cluster==nm); bg=(H.supercluster==H.supercluster[sel].iloc[0])&~sel
+    else: sel=(H.supercluster==nm); bg=~sel
+    for pth in PC.columns:
+        x=PC.loc[sel.values,pth]; y=PC.loc[bg.values,pth]
+        if x.std()==0 and y.std()==0 and x.mean()==y.mean(): continue
+        pv=mannwhitneyu(x,y).pvalue; sig.append(dict(node=nm,pathway=pth,function=fnmap[pth],mean_in=x.mean(),mean_bg=y.mean(),cliffs_delta=cd(x,y),p=pv))
+Sg=pd.DataFrame(sig); Sg['q_BH']=multipletests(Sg.p,method='fdr_bh')[1]
+Sg['signature']=(Sg.cliffs_delta>0.5)&(Sg.q_BH<0.05)
+Sg.sort_values(['node','cliffs_delta'],ascending=[True,False]).to_csv('cluster_signature_pathways.csv',index=False)
+top=Sg[Sg.signature].sort_values('cliffs_delta',ascending=False).groupby('node').head(3).groupby('node').apply(lambda d:'; '.join(f'{r.pathway} ({r.mean_in:.2f} vs {r.mean_bg:.2f})' for r in d.itertuples()))
+Ann['signature_pathways']=Ann.node.map(top).fillna('—')
+Ann.to_csv('cluster_annotation.csv',index=False)
+pd.set_option('display.width',250,'display.max_colwidth',120)
+print(Ann[['node','n_MAG','n_detected','dominant_phylum','phylum_share','top_genera','relab_obesity','relab_control']].round(3).to_string())
+print(Ann[['node','signature_pathways']].to_string())
+# ---- community-level pathway completeness (abundance-weighted)
+W=(P.T@PC)   # sample x pathway
+res=[]
+for pth in W.columns:
+    o,c=W.loc[ob,pth],W.loc[ct,pth]
+    res.append(dict(pathway=pth,function=fnmap[pth],mean_ob=o.mean(),mean_ct=c.mean(),cliffs_delta=cd(o,c),p=mannwhitneyu(o,c).pvalue))
+Wc=pd.DataFrame(res); Wc['q_BH']=multipletests(Wc.p,method='fdr_bh')[1]; Wc.sort_values('p').to_csv('community_pathway_comparison.csv',index=False)
+print(Wc.sort_values('p').head(10).round(4).to_string())
+# ---- taxonomy
+def comp(M,label):
+    out=[]
+    for k in M.index:
+        o,c=M.loc[k,ob],M.loc[k,ct]
+        if (M.loc[k]>0).sum()<6: continue
+        out.append(dict(level=label,taxon=k,mean_ob=o.mean(),mean_ct=c.mean(),cliffs_delta=cd(o,c),p=mannwhitneyu(o,c).pvalue))
+    d=pd.DataFrame(out); d['q_BH']=multipletests(d.p,method='fdr_bh')[1]; return d
+T=pd.concat([comp(P.groupby(H.phylum.values).sum(),'phylum'),comp(P.groupby(H.genus.values).sum(),'genus'),comp(P.groupby(H.species.values).sum(),'species')])
+T.sort_values('p').to_csv('taxonomy_comparison.csv',index=False)
+print(T.sort_values('p').head(14).round(4).to_string())
+# diversity
+sh=-(P.where(P>0)*np.log(P.where(P>0))).sum(); rich=(P>0).sum()
+fb=P.groupby(H.phylum.values).sum()
+fbr=np.log2((fb.loc['Bacillota']+1e-6)/(fb.loc['Bacteroidota']+1e-6))
+div=pd.DataFrame({'Shannon':sh,'Richness':rich,'log2_Firm_Bact':fbr})
+dd=[dict(metric=c,mean_ob=div.loc[ob,c].mean(),mean_ct=div.loc[ct,c].mean(),p=mannwhitneyu(div.loc[ob,c],div.loc[ct,c]).pvalue) for c in div]
+print(pd.DataFrame(dd).round(4)); div.join(m).to_csv('sample_diversity.csv')
+r=R[R.node=='ROOT'].set_index('sample'); print('ROOT SE vs Shannon rho',spearmanr(r.SE,sh.reindex(r.index))[0],'vs richness',spearmanr(r.SE,rich.reindex(r.index))[0])
+
+######## keystone.py
+import numpy as np,pandas as pd,warnings
+warnings.filterwarnings('ignore')
+from prep import load
+F,A,m,tax,a,ann=load()
+H=pd.read_csv('hierarchy.csv',index_col=0).loc[F.columns]
+J=np.load('Eprior.npy'); P=A.div(A.sum(0),axis=1)
+def pagerank(Wm,d=0.85,it=200):
+    n=len(Wm); s=Wm.sum(1); s[s==0]=1; T=Wm/s[:,None]; r=np.ones(n)/n
+    for _ in range(it):
+        rn=(1-d)/n+d*(T.T@r)
+        if np.abs(rn-r).sum()<1e-12: break
+        r=rn
+    return r
+def Lmat(samples):
+    Pm=P[samples].values.T          # s x m
+    E=(Pm.T@Pm)*J                   # eq.3
+    np.fill_diagonal(E,0); pos=E[E>0]; mn,mx=pos.min(),pos.max()
+    L=np.where(E>0,(np.log(np.where(E>0,E,1))-np.log(mn))/(np.log(mx)-np.log(mn)),0)   # eq.4
+    np.fill_diagonal(L,0); return L
+def summarize(pr):
+    o=np.argsort(-pr); return o,pr[o]
+out={}
+rng=np.random.default_rng(7)
+for g in ['obesity','control']:
+    s=list(m.index[m.group==g]); pr=pagerank(Lmat(s)); o,v=summarize(pr)
+    tab=pd.DataFrame({'MAG':F.columns[o[:10]],'species':H.species.values[o[:10]],'genus':H.genus.values[o[:10]],'cluster':H.cluster.values[o[:10]],'PageRank':v[:10]})
+    tab['rel_to_top']=tab.PageRank/tab.PageRank.iloc[0]
+    tab.to_csv(f'keystone_{g}.csv',index=False); print(g); print(tab.round(5).to_string())
+    # topology: gap top1 vs top2, top1-3 spread, Gini
+    gini=lambda x:(np.abs(x[:,None]-x[None,:]).sum())/(2*len(x)**2*x.mean())
+    out[g]=dict(top1_over_top2=v[0]/v[1],top3_spread=(v[0]-v[2])/v[0],gini=gini(pr),top_cluster_share_top10=H.cluster.values[o[:10]].tolist())
+    # bootstrap/subsample to equal n=14 (stability + size-matching)
+    gaps=[];tops=[];sp3=[]
+    for _ in range(100):
+        ss=list(rng.choice(s,14,replace=False)); pr2=pagerank(Lmat(ss)); o2,v2=summarize(pr2)
+        gaps.append(v2[0]/v2[1]); sp3.append((v2[0]-v2[2])/v2[0]); tops.append(F.columns[o2[0]])
+    out[g].update(boot_gap_mean=np.mean(gaps),boot_gap_ci=np.percentile(gaps,[2.5,97.5]).round(3).tolist(),boot_spread3_mean=np.mean(sp3),
+                  boot_top_species=pd.Series([H.loc[t,'species'] for t in tops]).value_counts().head(4).to_dict(),boot_gaps=gaps)
+for g,d in out.items(): print(g,{k:v for k,v in d.items() if k!='boot_gaps'})
+from scipy.stats import mannwhitneyu
+print('bootstrap gap diff p',mannwhitneyu(out['obesity']['boot_gaps'],out['control']['boot_gaps']).pvalue)
+pd.DataFrame({g:{k:v for k,v in d.items() if k!='boot_gaps'} for g,d in out.items()}).to_csv('keystone_summary.csv')
+
+######## problemko.py
+import yaml,re,pandas as pd
+from prep import load
+F,A,m,tax,a,ann=load()
+y=yaml.safe_load(open('/mnt/user-data/uploads/pathways.yaml'))['pathways']
+notes={'K10810':'в yaml помечено «функцию уточнить» (шаг M00895); сверить с модулем M00895','K11264':'сомнение: сверить, что это действительно метилмалонил-CoA-декарбоксилаза (mmd), а не субъединица ацетил-CoA-карбоксилазы',
+'K19697':'сомнение: пропионаткиназа (tdcD) в KEGG, по памяти, K00932 — сверить','K20509':'субъединица комплекса mmd/глутаконил-CoA-декарбоксилазы — сверить состав комплекса',
+'K23351':'сверить состав комплекса','K23352':'сверить состав комплекса','K22015':'сверить: какой именно фермент (формиат-DH) и нужен ли в пути Вуда–Льюнгдаля',
+'K05299':'сверить: NADP-зависимая fdhA vs fdhF/fdoG (формиат-DH), возможны альтернативы'}
+rows=[]
+for p in y:
+    ev=p.get('evidence','нет метки')
+    if ev in ('KEGG_checked','KEGG_module'): continue
+    for rt,steps in p['routes'].items():
+        for s in steps:
+            for alt in s['ko']:
+                kos=alt.split('+')
+                for k in kos:
+                    inT=k in F.index
+                    rows.append(dict(pathway_id=p['id'],pathway=p['name'],function=p['function'],evidence=ev,route=rt,step=s['step'],core=s.get('core',False),optional=s.get('optional',False),
+                        alternative=alt,KO=k,in_KO_table=inT,n_MAG_with_KO=int(F.loc[k].sum()) if inT else 0,note=notes.get(k,''),
+                        your_KEGG_module_or_correction=''))
+D=pd.DataFrame(rows)
+D['problem']=''
+D.loc[~D.in_KO_table,'problem']+='KO отсутствует в таблице KO (не может быть учтён); '
+D.loc[(D.in_KO_table)&(D.n_MAG_with_KO==0),'problem']+='KO в таблице, но ни у одного MAG; '
+D.loc[D.note!='','problem']+='требует сверки с KEGG; '
+D.loc[D.evidence=='нет метки','problem']+='путь не сверен с KEGG (нет метки evidence); '
+D.loc[D.evidence=='KEGG_partly_checked','problem']+='путь сверен частично; '
+D.to_csv('/mnt/user-data/outputs/problem_KO_for_KEGG_check.tsv',sep='\t',index=False)
+print(len(D),D.pathway_id.nunique()); print(D.groupby('pathway_id').agg(n=('KO','size'),notin=('in_KO_table',lambda x:(~x).sum()),zero=('n_MAG_with_KO',lambda x:(x==0).sum())).to_string())
+print(D[D.problem.str.contains('отсутствует|ни у одного')][['pathway_id','KO','problem']].to_string())
+
+######## outputs.py
+import pandas as pd,numpy as np,matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt,seaborn as sns
+from prep import load
+F,A,m,tax,a,ann=load()
+R=pd.read_csv('per_sample_node_metrics.csv'); C=pd.read_csv('group_comparison.csv'); O='/mnt/user-data/outputs/'
+col={'obesity':'#d95f02','control':'#1b9e77'}
+nodes=['ROOT','C','E','C-1','A-4','E-2']
+fig,ax=plt.subplots(2,3,figsize=(13,7))
+for a_,nm in zip(ax.ravel(),nodes):
+    d=R[(R.node==nm)]; sns.boxplot(data=d,x='group',y='SE',order=['control','obesity'],palette=col,ax=a_,showfliers=False)
+    sns.stripplot(data=d,x='group',y='SE',order=['control','obesity'],color='k',size=3,ax=a_)
+    r=C[(C.node==nm)&(C.metric=='SE')].iloc[0]; a_.set_title(f'{nm}  q={r.q_BH:.3f}, δ={r.cliffs_delta:.2f}'); a_.set_xlabel('')
+plt.suptitle('Структурная энтропия (SE): ожирение vs норма'); plt.tight_layout(); plt.savefig(O+'fig1_SE_boxplots.png',dpi=150); plt.close()
+order=['ROOT']+sorted(set(R.node)-{'ROOT'},key=lambda x:(0 if '-' not in x else 1,x.split('-')[0],int(x.split('-')[1]) if '-' in x else 0))
+fig,ax=plt.subplots(1,2,figsize=(13,6),gridspec_kw={'width_ratios':[3,1]})
+M=C[C.metric.isin(['SE','FR','nFR'])].pivot(index='node',columns='metric',values='cliffs_delta').reindex(order)[['SE','FR','nFR']]
+Q=C[C.metric.isin(['SE','FR','nFR'])].pivot(index='node',columns='metric',values='q_BH').reindex(order)[['SE','FR','nFR']]
+lab=M.round(2).astype(str)+np.where(Q<0.05,' *','')
+sns.heatmap(M,annot=lab,fmt='',cmap='RdBu_r',center=0,vmin=-0.8,vmax=0.8,ax=ax[0],cbar_kws={'label':"Cliff's δ (ожирение − норма)"})
+ax[0].set_title('Различия групп по узлам (* q<0.05, BH)')
+Ab=pd.read_csv('abundance_richness_comparison.csv'); rl=Ab[Ab.metric=='relab'].set_index('node').reindex(order)
+sns.heatmap(rl[['cliffs_delta']],annot=True,fmt='.2f',cmap='RdBu_r',center=0,vmin=-0.8,vmax=0.8,ax=ax[1],cbar=False,yticklabels=False); ax[1].set_title('Отн. обилие\nузла (δ)')
+plt.tight_layout(); plt.savefig(O+'fig2_heatmap_deltas.png',dpi=150); plt.close()
+# Excel
+with pd.ExcelWriter(O+'FR_hierarchy_obesity_vs_control.xlsx') as w:
+    pd.read_csv('hierarchy.csv').to_excel(w,sheet_name='hierarchy_MAG',index=False)
+    pd.read_csv('cluster_annotation.csv').to_excel(w,sheet_name='cluster_annotation',index=False)
+    C.to_excel(w,sheet_name='group_comparison_SE_FR_nFR',index=False)
+    R.to_excel(w,sheet_name='per_sample_node_metrics',index=False)
+    Ab.to_excel(w,sheet_name='node_abundance_richness',index=False)
+    pd.read_csv('cluster_signature_pathways.csv').to_excel(w,sheet_name='cluster_signature_pathways',index=False)
+    pd.read_csv('community_pathway_comparison.csv').to_excel(w,sheet_name='community_pathways',index=False)
+    pd.read_csv('taxonomy_comparison.csv').to_excel(w,sheet_name='taxonomy',index=False)
+    pd.read_csv('sample_diversity.csv').to_excel(w,sheet_name='sample_diversity',index=False)
+    pd.read_csv('keystone_obesity.csv').to_excel(w,sheet_name='keystone_obesity',index=False)
+    pd.read_csv('keystone_control.csv').to_excel(w,sheet_name='keystone_control',index=False)
+print(C[(C.level=='root')|(C.level=='supercluster')][['node','metric','median_ob','median_ct','q_BH']].head(0))
+print(C[(C.metric=='nFR')&(C.q_BH<0.2)].shape, C[(C.metric=='FR')&(C.q_BH<0.2)].shape)
+
+######## treedata.py
+import numpy as np,pandas as pd
+from scipy.cluster.hierarchy import linkage,to_tree,leaves_list
+from scipy.spatial.distance import squareform
+from prep import load
+F,A,m,tax,a,ann=load(); O='/mnt/user-data/outputs/tree_data/'
+import os; os.makedirs(O,exist_ok=True)
+H=pd.read_csv('hierarchy.csv',index_col=0).loc[F.columns]; J=np.load('Eprior.npy'); D=1-J; np.fill_diagonal(D,0)
+pd.DataFrame(D,index=F.columns,columns=F.columns).round(5).to_csv(O+'MAG_distance_1minusJaccard.tsv',sep='\t')
+def grp_dist(labels):
+    u=sorted(labels.unique(),key=lambda x:(x.split('-')[0],int(x.split('-')[1]) if '-' in x else 0))
+    M=pd.DataFrame(0.0,index=u,columns=u)
+    for i in u:
+        for j in u:
+            ii=np.where(labels==i)[0];jj=np.where(labels==j)[0]; b=D[np.ix_(ii,jj)]
+            M.loc[i,j]=b.sum()/(len(ii)*(len(ii)-1)) if i==j else b.mean()
+    return M
+CD=grp_dist(H.cluster); SD=grp_dist(H.supercluster)
+CD.round(4).to_csv(O+'cluster_distance_matrix.tsv',sep='\t'); SD.round(4).to_csv(O+'supercluster_distance_matrix.tsv',sep='\t')
+def upgma(M):
+    X=M.values.copy(); np.fill_diagonal(X,0); return linkage(squareform(X,checks=False),'average')
+def nwk(node,names,pl):
+    if node.is_leaf(): return f'{names[node.id]}:{pl-node.dist:.4f}' if pl is not None else names[node.id]
+    s='('+','.join(nwk(c,names,node.dist) for c in [node.left,node.right])+')'
+    return s+(f':{pl-node.dist:.4f}' if pl is not None else '')
+# UPGMA of clusters (between-cluster mean distance) + check SC membership
+Z=upgma(CD); t=to_tree(Z); open(O+'cluster_UPGMA_dendrogram.nwk','w').write(nwk(t,list(CD.index),None)+';\n')
+ZS=upgma(SD); ts=to_tree(ZS); open(O+'supercluster_UPGMA_dendrogram.nwk','w').write(nwk(ts,list(SD.index),None)+';\n')
+ordc=[CD.index[i] for i in leaves_list(Z)]; print('UPGMA cluster order:',ordc); print('SC UPGMA order:',[SD.index[i] for i in leaves_list(ZS)])
+# SE-hierarchy Newick: root -> SC -> FRC -> MAG, branch lengths = half mean distance
+scs=[SD.index[i] for i in leaves_list(ZS)]
+def safe(x): return str(x).replace(' ','_').replace('(','').replace(')','').replace(',','').replace(':','').replace(';','')
+parts=[]
+dSC=SD.values[np.triu_indices(len(SD),1)].mean()/2
+for s in scs:
+    cl=[c for c in CD.index if c.startswith(s+'-')]; cparts=[]
+    for c in cl:
+        idx=np.where(H.cluster==c)[0]; d=D[np.ix_(idx,idx)]; mean_in=d.sum(1)/(len(idx)-1)
+        leaves=','.join(f'{safe(F.columns[i])}:{mean_in[k]/2:.4f}' for k,i in enumerate(idx))
+        others=[x for x in cl if x!=c]; blen=np.mean([CD.loc[c,x] for x in others])/2 if others else CD.loc[c,c]/2
+        cparts.append(f'({leaves}){c}:{blen:.4f}')
+    parts.append(f'({",".join(cparts)}){s}:{dSC:.4f}')
+open(O+'SE_hierarchy_MAG_tree.nwk','w').write(f'({",".join(parts)})ROOT;\n')
+# node table for annotation (iTOL / ggtree)
+ann_=pd.read_csv('cluster_annotation.csv'); gc=pd.read_csv('group_comparison.csv'); se=gc[gc.metric=='SE'].set_index('node')
+nodes=ann_.set_index('node').join(se[['median_ob','median_ct','cliffs_delta','q_BH']].rename(columns={'median_ob':'SE_median_obesity','median_ct':'SE_median_control','cliffs_delta':'SE_cliffs_delta','q_BH':'SE_q_BH'}))
+nodes['parent']=[ 'ROOT' if '-' not in n else n.split('-')[0] for n in nodes.index]
+nodes.to_csv(O+'node_table_for_annotation.tsv',sep='\t')
+H.assign(MAG=H.index)[['MAG','supercluster','cluster','phylum','genus','species']].to_csv(O+'MAG_to_cluster_table.tsv',sep='\t',index=False)
+# figure
+import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt,seaborn as sns
+from scipy.cluster.hierarchy import dendrogram
+fig,ax=plt.subplots(1,2,figsize=(15,6.5),gridspec_kw={'width_ratios':[1,1.2]})
+dendrogram(Z,labels=list(CD.index),orientation='left',ax=ax[0]); ax[0].set_title('UPGMA кластеров (среднее 1−Jaccard)'); ax[0].set_xlabel('дистанция')
+o=[CD.index[i] for i in leaves_list(Z)]
+sns.heatmap(CD.loc[o,o],cmap='viridis_r',ax=ax[1],cbar_kws={'label':'средняя 1−Jaccard'}); ax[1].set_title('Дистанции между кластерами (диагональ = внутри)')
+plt.tight_layout(); plt.savefig(O+'cluster_dendrogram_heatmap.png',dpi=150)
+print(SD.round(3).to_string()); print(CD.round(2).iloc[:,:6].to_string())
+# do UPGMA clusters respect SC?
+import itertools
+sc_of={c:c.split('-')[0] for c in CD.index}
+print({c:sc_of[c] for c in ordc})
+
+######## netfig.py
+import numpy as np,pandas as pd,networkx as nx,matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+O='/mnt/user-data/outputs/tree_data/'
+N=pd.read_csv(O+'node_table_for_annotation.tsv',sep='\t',index_col=0); CD=pd.read_csv(O+'cluster_distance_matrix.tsv',sep='\t',index_col=0); SD=pd.read_csv(O+'supercluster_distance_matrix.tsv',sep='\t',index_col=0)
+order=['B','D','A','C','E']   # UPGMA order of superclusters
+pc={'Bacillota':'#e6ab02','Bacteroidota':'#1f78b4','Pseudomonadota':'#b2df8a','Actinomycetota':'#e7298a','Verrucomicrobiota':'#7570b3'}
+col=lambda n:pc.get(N.loc[n,'dominant_phylum'],'#999')
+size=lambda n:60+N.loc[n,'n_MAG']*14
+# --- A: radial hierarchy
+pos={'ROOT':(0,0)}; ang0=0
+nclu={s:[c for c in N.index if c.startswith(s+'-')] for s in order}; tot=sum(len(v) for v in nclu.values()); k=0
+for s in order:
+    cs=nclu[s]; angs=[2*np.pi*(k+i+.5)/tot for i in range(len(cs))]; k+=len(cs); a=np.mean(angs)
+    pos[s]=(2.2*np.cos(a),2.2*np.sin(a))
+    for c,an in zip(cs,angs): pos[c]=(4.6*np.cos(an),4.6*np.sin(an))
+G=nx.Graph(); 
+for n in N.index: G.add_edge(N.loc[n,'parent'],n)
+fig,ax=plt.subplots(figsize=(11,11)); nx.draw_networkx_edges(G,pos,ax=ax,edge_color='#888',width=1.5)
+for n in list(N.index)+['ROOT']:
+    if n=='ROOT': ax.scatter(*pos[n],s=150,c='k',zorder=3); continue
+    sig=N.loc[n,'SE_q_BH']<0.05
+    ax.scatter(*pos[n],s=size(n),c=col(n),edgecolor='red' if sig else 'k',linewidths=3 if sig else 0.8,zorder=3)
+    x,y=pos[n]; lab=f'{n}\n({int(N.loc[n,"n_MAG"])})'
+    if '-' in n: r=1.18; ax.text(x*r,y*r,lab,ha='center',va='center',fontsize=8)
+    else: ax.text(x,y,n,ha='center',va='center',fontsize=11,fontweight='bold')
+h=[Line2D([],[],marker='o',ls='',color=c,label=p,markersize=9) for p,c in pc.items()]+[Line2D([],[],marker='o',ls='',mfc='w',mec='red',mew=3,label='SE ниже/иная при ожирении, q<0.05',markersize=9)]
+ax.legend(handles=h,loc='lower left',fontsize=8,title='доминирующая фила'); ax.set_title('Иерархия SE: размер узла ~ число геномов (в скобках)'); ax.axis('equal'); ax.axis('off')
+plt.tight_layout(); plt.savefig(O+'network_hierarchy_radial.png',dpi=160); plt.close()
+# --- B: similarity network of clusters (force-directed), edges = top similarities
+S=1-CD.copy(); Sv=np.array(S.values,copy=True); np.fill_diagonal(Sv,0); S=pd.DataFrame(Sv,index=S.index,columns=S.columns); G2=nx.Graph(); G2.add_nodes_from(S.index)
+th=np.percentile(S.values[np.triu_indices(len(S),1)],70)
+for i in S.index:
+    for j in S.index:
+        if i<j and S.loc[i,j]>=th: G2.add_edge(i,j,weight=S.loc[i,j])
+for c in S.index:  # keep graph connected: nearest neighbour
+    j=S.loc[c].drop(c).idxmax(); G2.add_edge(c,j,weight=S.loc[c,j])
+p2=nx.spring_layout(G2,weight='weight',seed=3,k=0.9,iterations=500)
+cl=[c for c in N.index if '-' in c]; scol={'A':'#e6ab02','B':'#1f78b4','C':'#33a02c','D':'#e7298a','E':'#6a3d9a'}
+fig,ax=plt.subplots(figsize=(10,9)); w=np.array([G2[u][v]['weight'] for u,v in G2.edges]); w=(w-w.min())/(w.max()-w.min()+1e-9)
+nx.draw_networkx_edges(G2,p2,ax=ax,width=0.5+4*w,edge_color='#999',alpha=.7)
+for c in cl:
+    sig=N.loc[c,'SE_q_BH']<0.05; ax.scatter(*p2[c],s=size(c),c=scol[c.split('-')[0]],edgecolor='red' if sig else 'k',linewidths=3 if sig else .8,zorder=3); ax.text(*p2[c],c,ha='center',va='center',fontsize=8)
+ax.legend(handles=[Line2D([],[],marker='o',ls='',color=v,label=k,markersize=9) for k,v in scol.items()],title='суперкластер',loc='best',fontsize=8)
+ax.set_title('Сеть сходства кластеров (толщина ребра ~ 1−дистанция; топ-30% связей + ближайший сосед)'); ax.axis('off'); plt.tight_layout(); plt.savefig(O+'network_similarity_force.png',dpi=160); plt.close()
+# --- tables for Cytoscape / Gephi
+nodes=N.reset_index().rename(columns={'node':'id'}); nodes.loc[len(nodes)]={'id':'ROOT','n_MAG':N.n_MAG[~N.index.str.contains('-')].sum()}
+nodes['level']=np.where(nodes.id=='ROOT','root',np.where(nodes.id.str.contains('-'),'FRC','supercluster')); nodes['node_color']=[col(i) if i!='ROOT' else '#000' for i in nodes.id]
+nodes.to_csv(O+'network_nodes.tsv',sep='\t',index=False)
+e=[dict(source=N.loc[n,'parent'],target=n,type='hierarchy',weight=1) for n in N.index]
+e+=[dict(source=u,target=v,type='similarity',weight=round(S.loc[u,v],4)) for u,v in G2.edges]
+pd.DataFrame(e).to_csv(O+'network_edges.tsv',sep='\t',index=False)
+
+######## xl.py
+import pandas as pd,numpy as np
+from openpyxl.styles import Font,PatternFill,Alignment
+from openpyxl.utils import get_column_letter
+P='/mnt/user-data/outputs/FR_hierarchy_obesity_vs_control.xlsx'
+x=pd.ExcelFile(P); sheets={s:x.parse(s) for s in x.sheet_names}
+ann=pd.read_csv('cluster_annotation.csv'); gc=pd.read_csv('group_comparison.csv'); se=gc[gc.metric=='SE'].set_index('node'); nf=gc[gc.metric=='nFR'].set_index('node'); fr=gc[gc.metric=='FR'].set_index('node')
+def key(n): return (n.split('-')[0], int(n.split('-')[1]) if '-' in n else 0)
+ann['k']=ann.node.map(key); ann=ann.sort_values('k').drop(columns='k')
+T=pd.DataFrame({'Узел':ann.node,'Уровень':np.where(ann.node.str.contains('-'),'кластер (FRC)','суперкластер'),
+ 'Родитель':[n.split('-')[0] if '-' in n else 'корень' for n in ann.node],
+ 'Геномов (MAG)':ann.n_MAG,'Детектировано в образцах':ann.n_detected,
+ 'Доминирующая фила':ann.dominant_phylum,'Доля доминирующей филы':ann.phylum_share,'Состав по филам (LPSN)':ann.phyla,
+ 'Основные роды (число геномов)':ann.top_genera,'Наиболее обильные виды':ann.top_abundant_species,
+ 'Сумм. отн. обилие, ожирение':ann.relab_obesity.round(3),'Сумм. отн. обилие, норма':ann.relab_control.round(3),
+ 'SE медиана, ожирение':ann.node.map(se.median_ob).round(3),'SE медиана, норма':ann.node.map(se.median_ct).round(3),
+ "SE: Cliff's δ (ож. − норма)":ann.node.map(se.cliffs_delta).round(2),'SE: q (BH)':ann.node.map(se.q_BH).round(3),
+ 'nFR: q (BH)':ann.node.map(nf.q_BH).round(3),'FR: q (BH)':ann.node.map(fr.q_BH).round(3),
+ 'Сигнатурные пути (полнота внутри vs вне)':ann.signature_pathways})
+T['Доля доминирующей филы']=(T['Доля доминирующей филы']*100).round(0).astype(int).astype(str)+'%'
+order=['clusters']+[s for s in sheets if s!='cluster_annotation']
+with pd.ExcelWriter(P,engine='openpyxl') as w:
+    T.to_excel(w,sheet_name='clusters',index=False)
+    for s in order[1:]: sheets[s].to_excel(w,sheet_name=s,index=False)
+    for s,ws in w.sheets.items():
+        ws.freeze_panes='B2'
+        for c in ws[1]: c.font=Font(bold=True,color='FFFFFF'); c.fill=PatternFill('solid',fgColor='305496'); c.alignment=Alignment(wrap_text=True,vertical='center')
+        for i,col in enumerate(ws.columns,1):
+            ml=max(len(str(c.value)) if c.value is not None else 0 for c in list(col)[:60]); ws.column_dimensions[get_column_letter(i)].width=min(max(10,ml+2),(60 if s=='clusters' else 40))
+    ws=w.sheets['clusters']
+    for r in ws.iter_rows(min_row=2):
+        sc=r[1].value=='суперкластер'
+        for c in r:
+            c.alignment=Alignment(wrap_text=True,vertical='top')
+            if sc: c.font=Font(bold=True); c.fill=PatternFill('solid',fgColor='DDEBF7')
+        if r[15].value is not None and r[15].value<0.05: r[15].fill=PatternFill('solid',fgColor='F8CBAD')
+print(order); print(T.iloc[:6,[0,3,5,6,12,13,15]].to_string())
+
+######## cluster_genomes.py
+#!/usr/bin/env python3
+"""
+Кластеризация геномов (MAG) по базе функций: иерархия функциональной избыточности
+на основе минимизации структурной энтропии (PySEAT), как в Jiang et al. 2026 (Microbiome 14:17).
+
+Что делает скрипт
+  1. читает таблицу наличия/отсутствия функций (строки = KO/dbCAN-признаки, столбцы = MAG, имена столбцов вида <MAG>.ko.tsv);
+  2. считает сходство между геномами: коэффициент Жаккара по бинарным профилям (расстояние = 1 - Жаккар);
+  3. шаг 1: PySEAT на всей сети -> СУПЕРКЛАСТЕРЫ (число выбирается по минимуму структурной энтропии);
+  4. шаг 2: PySEAT отдельно внутри каждого суперкластера -> КЛАСТЕРЫ;
+  5. называет суперкластеры A, B, C, ... (по убыванию числа геномов), кластеры 1, 2, 3, ... (сквозная нумерация по убыванию числа геномов);
+  6. сохраняет таблицу "геном -> суперкластер -> кластер".
+
+Запуск:  python cluster_genomes.py --ko KO_presence_absence_bile_carb.tsv --abundance MAG_table_abundance-2.tsv --outdir results
+"""
+import argparse, importlib.util, os, sys, types
+import numpy as np
+import pandas as pd
+
+
+def load_pyseat():
+    """Импортирует pyseat.SEAT без тяжёлых зависимостей (torch) и с исправлением совместимости
+    со старым кодом (networkx >= 3, scikit-learn >= 1.6). Файл библиотеки на диске не меняется."""
+    spec = importlib.util.find_spec('pyseat')
+    if spec is None:
+        sys.exit('Не найден пакет pyseat. Установите: pip install pyseat --no-deps')
+    pkg_dir = list(spec.submodule_search_locations)[0]
+    pkg = types.ModuleType('pyseat'); pkg.__path__ = [pkg_dir]; sys.modules['pyseat'] = pkg
+    src = open(os.path.join(pkg_dir, 'SEAT.py'), encoding='utf-8').read()
+    src = src.replace('nx.from_numpy_matrix', 'nx.from_numpy_array')
+    mod = types.ModuleType('pyseat.SEAT'); mod.__package__ = 'pyseat'; mod.__file__ = os.path.join(pkg_dir, 'SEAT.py')
+    sys.modules['pyseat.SEAT'] = mod
+    exec(compile(src, mod.__file__, 'exec'), mod.__dict__)
+    return mod.pySETree
+
+
+def read_genomes(ko_path, abundance_path):
+    k = pd.read_csv(ko_path, sep='\t', index_col=0, low_memory=False)
+    cols = [c for c in k.columns if str(c).endswith('.ko.tsv')]
+    if not cols:
+        sys.exit('В таблице функций нет столбцов с суффиксом ".ko.tsv" (имена MAG).')
+    F = k[cols].astype(float); F.columns = [c[:-len('.ko.tsv')] for c in cols]
+    F = (F > 0).astype(float)
+    if abundance_path:
+        a = pd.read_csv(abundance_path, sep='\t', decimal=',')
+        name_col = 'Название МАГ' if 'Название МАГ' in a.columns else a.columns[0]
+        order = [m for m in a[name_col].drop_duplicates() if m in F.columns]   # порядок как в таблице обилия
+        n_lost = F.shape[1] - len(order)
+        print(f'MAG в таблице функций: {F.shape[1]}; в обеих таблицах: {len(order)} (исключено {n_lost})')
+        F = F[order]
+    empty = (F.sum() == 0).sum()
+    if empty:
+        print(f'Внимание: {empty} геномов без единой функции - сходство с ними равно 0.')
+    return F
+
+
+def jaccard(F):
+    X = F.values.T
+    inter = X @ X.T; cnt = X.sum(1)
+    union = cnt[:, None] + cnt[None, :] - inter
+    J = np.divide(inter, union, out=np.zeros_like(inter), where=union > 0)
+    np.fill_diagonal(J, 1.0)
+    return J
+
+
+def knn_graph(aff, k):
+    n = aff.shape[0]; k = min(k, n - 1); K = np.zeros_like(aff)
+    for i in range(n):
+        row = aff[i].copy(); row[i] = -1
+        K[i, np.argsort(-row)[:k]] = 1
+    K = (K + K.T) / 2; K[np.nonzero(K)] = 1
+    return K
+
+
+def se_clusters(pySETree, aff, knn_k, max_k):
+    t = pySETree(aff.copy(), knn_graph(aff, knn_k), min_k=1, max_k=max_k, strategy='top_down', verbose=False)
+    t.build_tree()
+    t.contract_tree(t.Z, list(range(1, max_k + 1)))
+    return np.array(t.optimal_clusters), int(t.optimal_k), t.se_scores
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--ko', required=True, help='таблица функций (KO_presence_absence_bile_carb.tsv)')
+    ap.add_argument('--abundance', default=None, help='таблица обилия MAG (MAG_table_abundance-2.tsv); если указана - используются только MAG из обеих таблиц')
+    ap.add_argument('--outdir', default='results')
+    ap.add_argument('--knn', type=int, default=10, help='число ближайших соседей в графе (по умолчанию 10)')
+    ap.add_argument('--max-k-top', type=int, default=25, help='максимум суперкластеров при поиске (25)')
+    ap.add_argument('--max-k-sub', type=int, default=12, help='максимум кластеров внутри суперкластера (12; ограничено n/3)')
+    ap.add_argument('--save-distance', action='store_true', help='сохранить полную матрицу расстояний 1-Жаккар (большой файл)')
+    args = ap.parse_args()
+    os.makedirs(args.outdir, exist_ok=True)
+
+    pySETree = load_pyseat()
+    F = read_genomes(args.ko, args.abundance)
+    mags = np.array(F.columns); J = jaccard(F)
+    print(f'Геномов: {len(mags)}, признаков: {F.shape[0]}')
+    if args.save_distance:
+        D = 1 - J; np.fill_diagonal(D, 0)
+        pd.DataFrame(D, index=mags, columns=mags).round(5).to_csv(os.path.join(args.outdir, 'MAG_distance_1minusJaccard.tsv'), sep='\t')
+
+    # --- шаг 1: суперкластеры
+    top, k_top, se_scores = se_clusters(pySETree, J, args.knn, args.max_k_top)
+    print(f'Суперкластеров (минимум структурной энтропии): {k_top}')
+    order = pd.Series(top).value_counts().index.tolist()            # по убыванию размера
+    letters = [chr(ord('A') + i) for i in range(len(order))]
+    sc_name = dict(zip(order, letters))
+
+    # --- шаг 2: кластеры внутри каждого суперкластера
+    rows = []
+    for old in order:
+        S = sc_name[old]; idx = np.where(top == old)[0]; n = len(idx)
+        if n < 8:
+            rows += [(mags[i], S, 1) for i in idx]; continue
+        sub = J[np.ix_(idx, idx)].copy(); max_k = min(args.max_k_sub, n // 3)
+        sl, k_sub, _ = se_clusters(pySETree, sub, min(args.knn, n - 1), max_k)
+        o2 = pd.Series(sl).value_counts().index.tolist(); nm = {o: i + 1 for i, o in enumerate(o2)}
+        print(f'  суперкластер {S}: {n} геномов -> {k_sub} кластеров, размеры {pd.Series(sl).value_counts().tolist()}')
+        rows += [(mags[i], S, nm[s]) for i, s in zip(idx, sl)]
+    H = pd.DataFrame(rows, columns=['MAG', 'supercluster', 'cluster_in_supercluster']).set_index('MAG').loc[mags]
+
+    # --- сквозная нумерация кластеров 1..N по убыванию числа геномов
+    sizes = H.groupby(['supercluster', 'cluster_in_supercluster']).size().rename('n_genomes').reset_index()
+    sizes['sc_rank'] = sizes.supercluster.map({l: i for i, l in enumerate(letters)})
+    sizes = sizes.sort_values(['n_genomes', 'sc_rank', 'cluster_in_supercluster'], ascending=[False, True, True]).reset_index(drop=True)
+    sizes['cluster'] = np.arange(1, len(sizes) + 1)
+    sizes['cluster_label'] = sizes.supercluster + '-' + sizes.cluster_in_supercluster.astype(str)
+    key = {(r.supercluster, r.cluster_in_supercluster): r.cluster for r in sizes.itertuples()}
+    H['cluster'] = [key[(s, c)] for s, c in zip(H.supercluster, H.cluster_in_supercluster)]
+    H['cluster_label'] = H.supercluster + '-' + H.cluster_in_supercluster.astype(str)   # старое обозначение (A-1, A-2, ...)
+    out = H.reset_index()[['MAG', 'supercluster', 'cluster', 'cluster_label']]
+    out.to_csv(os.path.join(args.outdir, 'genome_clusters.tsv'), sep='\t', index=False)
+    sizes[['supercluster', 'cluster', 'cluster_label', 'n_genomes']].to_csv(os.path.join(args.outdir, 'cluster_sizes.tsv'), sep='\t', index=False)
+    sc_sizes = H.groupby('supercluster').size().rename('n_genomes').reset_index()
+    sc_sizes.to_csv(os.path.join(args.outdir, 'supercluster_sizes.tsv'), sep='\t', index=False)
+    np.save(os.path.join(args.outdir, 'Jaccard_similarity.npy'), J)
+    pd.Series(mags).to_csv(os.path.join(args.outdir, 'Jaccard_similarity_MAG_order.txt'), index=False, header=False)
+    print('\nГотово. Файлы в', os.path.abspath(args.outdir))
+    print(sizes[['supercluster', 'cluster', 'cluster_label', 'n_genomes']].to_string(index=False))
+
+
+if __name__ == '__main__':
+    main()
